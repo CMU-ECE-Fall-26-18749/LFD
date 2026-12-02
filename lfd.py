@@ -4,6 +4,9 @@ import argparse
 import asyncio
 import contextlib
 import json
+import os
+import signal
+from pathlib import Path
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
@@ -18,6 +21,30 @@ class LocalFaultDetector:
         self.boot_id = None
         self.last_boot_id = None
         self.changed = asyncio.Event()
+        self.replica_pid = None
+        self.process_start = None
+
+    def remember_process(self, pid):
+        if type(pid) is not int or pid <= 1:
+            return
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            self.replica_pid, self.process_start = pid, fields[19]
+        except OSError:
+            pass
+
+    def resume(self, message):
+        if (self.alive or not self.replica_pid
+                or message.get("boot_id") != self.last_boot_id):
+            return
+        try:
+            fields = Path(f"/proc/{self.replica_pid}/stat").read_text().rsplit(")", 1)[1].split()
+            if fields[19] == self.process_start and fields[0] in ("T", "t"):
+                os.kill(self.replica_pid, signal.SIGCONT)
+                log(f"{self.args.lfd_id}: RM recovery: resumed {self.args.replica_id} "
+                    f"pid={self.replica_pid}", "membership")
+        except (OSError, ProcessLookupError) as exc:
+            log(f"{self.args.lfd_id}: Cannot resume replica: {exc}", "fault")
 
     def set_status(self, alive, boot_id=None):
         if (alive, boot_id) != (self.alive, self.boot_id):
@@ -53,6 +80,7 @@ class LocalFaultDetector:
                         if args.gfd_url and (not isinstance(boot_id, str) or not boot_id):
                             raise ValueError("missing replica boot ID")
                         log(f"{args.lfd_id}: [{count}] Received heartbeat from {args.replica_id}", "heartbeat")
+                        self.remember_process(reply.get("pid"))
                         self.set_status(True, boot_id)
                         await asyncio.sleep(args.heartbeat_freq)
             except (OSError, TimeoutError, WebSocketException, ValueError) as exc:
@@ -94,7 +122,9 @@ class LocalFaultDetector:
                     async def receive():
                         async for raw in ws:
                             msg = json.loads(raw)
-                            if msg.get("type") == "heartbeat":
+                            if msg.get("type") == "resume":
+                                self.resume(msg)
+                            elif msg.get("type") == "heartbeat":
                                 count = msg["heartbeat_count"]
                                 log(f"{args.lfd_id}: [{count}] Received heartbeat from GFD", "heartbeat")
                                 await send({"type": "heartbeat_reply", "heartbeat_count": count})
